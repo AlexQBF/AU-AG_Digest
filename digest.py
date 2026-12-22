@@ -408,7 +408,10 @@ def clean_html_for_telegram(text):
     def strip_tag(m):
         tag = m.group(1).lower().lstrip("/")
         return m.group(0) if tag in allowed else ""
-    return re.sub(r"</?\s*([a-zA-Z0-9]+)[^>]*>", strip_tag, text)
+    text = re.sub(r"</?\s*([a-zA-Z0-9]+)[^>]*>", strip_tag, text)
+    # случайный "<" вне разрешённого тега (ИИ иногда ставит его в тексте) ломает разбор HTML
+    # в Telegram и всё сообщение отклоняется с ошибкой 400 — экранируем такие символы
+    return re.sub(r"<(?!/?(?:b|i|u|s|a|code|pre)\b[^<>]*>)", "&lt;", text)
 
 
 def send_to_telegram(text):
@@ -416,7 +419,8 @@ def send_to_telegram(text):
     if not TG_TOKEN or not TG_CHAT:
         print("[!] Нет TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID — вывод в лог:")
         print(text)
-        return
+        return True
+    ok = True
     LIMIT = 4096
     chunks, cur = [], ""
     for line in text.split("\n"):
@@ -434,7 +438,20 @@ def send_to_telegram(text):
                                 "disable_web_page_preview": "true"}, timeout=30)
         if not r.ok:
             print(f"[!] Ошибка отправки: {r.status_code} {r.text}")
+            if r.status_code == 400:
+                # Telegram не принял разметку — шлём тот же текст без форматирования, чтобы выпуск не пропал
+                plain = html.unescape(re.sub(r"<[^>]+>", "", chunk))
+                r = requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage",
+                                  data={"chat_id": TG_CHAT, "text": plain,
+                                        "disable_web_page_preview": "true"}, timeout=30)
+                if r.ok:
+                    print("[i] Отправлено без форматирования (запасной вариант).")
+                else:
+                    print(f"[!] Повторная отправка тоже не прошла: {r.status_code} {r.text}")
+            if not r.ok:
+                ok = False
         time.sleep(1)
+    return ok
 
 
 def main():
@@ -473,7 +490,10 @@ def main():
     if not ai_failed:
         body = trim_to_one_message(header, body, prices_block)
 
-    send_to_telegram(header + body + prices_block)
+    if not send_to_telegram(header + body + prices_block):
+        # сообщение не дошло — завершаем запуск с ошибкой: журналы не сохраняются,
+        # новости не помечаются отправленными и попадут в следующий запуск
+        raise SystemExit("[!] Дайджест не доставлен в Telegram — журналы не обновлены.")
 
     new_ids = [] if ai_failed else [p["id"] for p in items if p["id"]]
     sent_ids.update(new_ids)
