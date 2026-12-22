@@ -11,8 +11,8 @@
   4. Добавляет котировки золота и серебра (metals.dev) в конец
   5. Шлёт в Telegram-канал, сохраняет журналы (sent.json, recent_digests.json) и архив (digests/)
 
-Окно сбора: по будням 36ч, по понедельникам 72ч (захват пятницы-вечера и выходных).
-Запуск по будням; в сб/вс не работает.
+Окно сбора: от прошлого успешного выпуска плюс нахлёст (не меньше 36ч, не больше 120ч), поэтому
+выходные и задержки запуска не приводят к потере новостей. Запуск по будням; в сб/вс не работает.
 
 Секреты (GitHub Actions Secrets):
   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID  — токен бота и id боевого канала
@@ -40,6 +40,13 @@ DIGESTS_DIR = "digests"
 MAX_ITEMS_TO_AI = 200
 RECENT_DIGESTS_KEEP = 5
 REQUEST_TIMEOUT = 25
+SENT_KEEP = 4000          # сколько id обработанных материалов хранить в sent.json
+TG_MAX_PAGES = 4          # сколько страниц t.me/s листать вглубь по одному каналу (≈20 постов на страницу)
+WINDOW_MIN_H = 36         # минимальное окно сбора
+WINDOW_MAX_H = 120        # максимальное окно сбора
+WINDOW_OVERLAP_H = 12     # нахлёст на прошлый выпуск (повторы отсекаются по sent.json)
+# слова, по которым материал точно относится к теме: такие идут к ИИ первыми и не обрезаются лимитом
+PRIORITY_RE = re.compile(r"золот|серебр|драгмет|драгоценн|аффин|слитк|унци|gold|silver|bullion|precious", re.IGNORECASE)
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TG_CHAT = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -53,8 +60,21 @@ METALS_API_KEY = os.environ.get("METALS_API_KEY", "").strip()  # ключ metals
 MSK = timezone(timedelta(hours=3))
 
 
-def get_hours_window():
+def get_hours_window(last_run=None):
+    """Окно сбора в часах. Считаем от прошлого успешного выпуска (плюс нахлёст), чтобы при задержке
+    запуска или после выходных ничего не терялось. Если время прошлого выпуска неизвестно —
+    прежнее правило: 72ч в понедельник, 36ч в остальные дни."""
+    if last_run:
+        try:
+            gap = (datetime.now(timezone.utc) - datetime.fromisoformat(last_run)).total_seconds() / 3600
+            return int(min(max(gap + WINDOW_OVERLAP_H, WINDOW_MIN_H), WINDOW_MAX_H))
+        except Exception:
+            pass
     return 72 if datetime.now(MSK).weekday() == 0 else 36
+
+
+def fmt_ts(ts):
+    return ts.astimezone(MSK).strftime("%d.%m %H:%M") if ts else ""
 
 
 def load_json(path, default):
@@ -93,48 +113,71 @@ def parse_post_time(wrap):
 def collect_telegram(channels, cutoff, sent_ids):
     items = []
     for ch in channels:
-        try:
-            resp = requests.get(f"https://t.me/s/{ch['username']}", timeout=REQUEST_TIMEOUT,
-                                headers={"User-Agent": "Mozilla/5.0 (DigestBot/1.0)"})
-            if resp.status_code != 200:
-                print(f"[!] TG @{ch['username']}: HTTP {resp.status_code}")
-                continue
-            soup = BeautifulSoup(resp.text, "html.parser")
-        except Exception as e:
-            print(f"[!] TG {ch['name']}: ошибка — {e}")
-            continue
+        fresh, pages, seen, before = 0, 0, set(), None
+        while pages < TG_MAX_PAGES:
+            url = f"https://t.me/s/{ch['username']}" + (f"?before={before}" if before else "")
+            try:
+                resp = requests.get(url, timeout=REQUEST_TIMEOUT,
+                                    headers={"User-Agent": "Mozilla/5.0 (DigestBot/1.0)"})
+                if resp.status_code != 200:
+                    print(f"[!] TG @{ch['username']}: HTTP {resp.status_code}")
+                    break
+                soup = BeautifulSoup(resp.text, "html.parser")
+            except Exception as e:
+                print(f"[!] TG {ch['name']}: ошибка — {e}")
+                break
+            pages += 1
 
-        fresh = 0
-        for wrap in soup.select(".tgme_widget_message_wrap"):
-            msg = wrap.select_one(".tgme_widget_message")
-            if not msg:
-                continue
-            post_id = msg.get("data-post", "")
-            if not post_id or post_id in sent_ids:
-                continue
-            ts = parse_post_time(wrap)
-            if ts and ts < cutoff:
-                continue
-            tb = wrap.select_one(".tgme_widget_message_text")
-            if not tb:
-                continue
-            for br in tb.find_all("br"):
-                br.replace_with("\n")
-            text = tb.get_text().strip()
-            if not text:
-                continue
-            if len(text) > 800:
-                text = text[:800] + "…"
-            items.append({
-                "id": post_id,
-                "source": ch["name"],
-                "type": "Telegram-канал",
-                "title": "",
-                "text": text,
-                "link": "https://t.me/" + post_id,
-            })
-            fresh += 1
-        print(f"[i] TG {ch['name']}: новых {fresh}")
+            oldest_ts, min_num = None, None
+            for wrap in soup.select(".tgme_widget_message_wrap"):
+                msg = wrap.select_one(".tgme_widget_message")
+                if not msg:
+                    continue
+                post_id = msg.get("data-post", "")
+                if not post_id:
+                    continue
+                try:
+                    num = int(post_id.rsplit("/", 1)[1])
+                    min_num = num if min_num is None else min(min_num, num)
+                except (IndexError, ValueError):
+                    pass
+                ts = parse_post_time(wrap)
+                if ts and (oldest_ts is None or ts < oldest_ts):
+                    oldest_ts = ts
+                if post_id in sent_ids or post_id in seen:
+                    continue
+                seen.add(post_id)
+                if ts and ts < cutoff:
+                    continue
+                tb = wrap.select_one(".tgme_widget_message_text")
+                if not tb:
+                    continue
+                for br in tb.find_all("br"):
+                    br.replace_with("\n")
+                text = tb.get_text().strip()
+                if not text:
+                    continue
+                if len(text) > 800:
+                    text = text[:800] + "…"
+                items.append({
+                    "id": post_id,
+                    "source": ch["name"],
+                    "type": "Telegram-канал",
+                    "title": "",
+                    "text": text,
+                    "link": "https://t.me/" + post_id,
+                    "ts": ts,
+                })
+                fresh += 1
+
+            # следующая (более старая) страница нужна, только если вся эта страница свежее границы окна
+            if min_num is None or min_num <= 1 or oldest_ts is None or oldest_ts < cutoff:
+                break
+            if before is not None and min_num >= before:
+                break
+            before = min_num
+            time.sleep(0.3)
+        print(f"[i] TG {ch['name']}: новых {fresh}" + (f" (страниц: {pages})" if pages > 1 else ""))
         time.sleep(0.3)
     return items
 
@@ -163,13 +206,17 @@ def collect_rss(feeds, cutoff, sent_ids):
         try:
             resp = requests.get(feed["url"], timeout=REQUEST_TIMEOUT,
                                 headers={"User-Agent": "Mozilla/5.0 (DigestBot/1.0)"})
+            if resp.status_code != 200:
+                print(f"[!] RSS {feed['name']}: HTTP {resp.status_code}")
+                continue
             parsed = feedparser.parse(resp.content)
         except Exception as e:
             print(f"[!] RSS {feed['name']}: ошибка — {e}")
             continue
         got = len(parsed.entries)
         if getattr(parsed, "bozo", 0) and got == 0:
-            print(f"[!] RSS {feed['name']}: не похоже на RSS — 0")
+            print(f"[!] RSS {feed['name']}: не похоже на RSS — 0 "
+                  f"(HTTP {resp.status_code}, {resp.headers.get('Content-Type', '?')})")
             continue
         fresh = 0
         for entry in parsed.entries:
@@ -190,6 +237,7 @@ def collect_rss(feeds, cutoff, sent_ids):
                 "title": title,
                 "text": summary,
                 "link": entry.get("link", ""),
+                "ts": ts,
             })
             fresh += 1
         print(f"[i] RSS {feed['name']}: получено {got}, новых {fresh}")
@@ -198,10 +246,10 @@ def collect_rss(feeds, cutoff, sent_ids):
 
 
 def collect_all():
-    hours = get_hours_window()
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
     sent = load_json(SENT_FILE, {"ids": []})
     sent_ids = set(sent.get("ids", []))
+    hours = get_hours_window(sent.get("last_run"))
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
 
     channels = load_channels()
     feeds = load_feeds()
@@ -211,7 +259,13 @@ def collect_all():
     rss_items = collect_rss(feeds, cutoff, sent_ids)
     all_items = tg_items + rss_items
     print(f"[i] Итого новых: {len(all_items)} (ТГ {len(tg_items)} + сайты {len(rss_items)})")
-    return all_items[:MAX_ITEMS_TO_AI], sent_ids
+
+    # материалы с явным упоминанием золота/серебра — вперёд (сортировка устойчивая, порядок внутри групп прежний),
+    # чтобы лимит MAX_ITEMS_TO_AI отрезал только нерелевантный хвост
+    all_items.sort(key=lambda p: 0 if PRIORITY_RE.search(p["title"] + " " + p["text"]) else 1)
+    if len(all_items) > MAX_ITEMS_TO_AI:
+        print(f"[i] В ИИ уходит {MAX_ITEMS_TO_AI} из {len(all_items)}; остальные попадут в следующий запуск")
+    return all_items[:MAX_ITEMS_TO_AI], sent
 
 
 # ---------- Обработка через Gemini ----------
@@ -292,12 +346,16 @@ AI_SYSTEM = (
 def make_digest_ai(items, recent_topics):
     blocks = []
     for i, p in enumerate(items, 1):
-        head = f"[{i}] Тип: {p['type']} | Источник: {p['source']}\nСсылка: {p['link']}"
+        head = f"[{i}] Тип: {p['type']} | Источник: {p['source']}"
+        if p.get("ts"):
+            head += f" | Дата: {fmt_ts(p['ts'])}"
+        head += f"\nСсылка: {p['link']}"
         if p["title"]:
             head += f"\nЗаголовок: {p['title']}"
         head += f"\nТекст: {p['text']}"
         blocks.append(head)
-    user = "МАТЕРИАЛЫ:\n\n" + "\n\n".join(blocks)
+    user = (f"СЕГОДНЯ: {datetime.now(MSK).strftime('%d.%m.%Y %H:%M')} (время московское).\n\n"
+            "МАТЕРИАЛЫ:\n\n" + "\n\n".join(blocks))
     if recent_topics:
         user += "\n\nТЕМЫ ПРОШЛЫХ ДАЙДЖЕСТОВ (не повторять):\n" + "\n".join(f"- {t}" for t in recent_topics)
 
@@ -385,6 +443,28 @@ def fetch_prices():
 
 
 
+def _norm_url(u):
+    u = html.unescape(u).strip().lower().rstrip("/")
+    return re.sub(r"^https?://(www\.)?", "", u)
+
+
+def drop_unknown_links(body, items):
+    """Убирает из текста ИИ ссылки, которых не было в материалах (выдуманные или искажённые).
+    Ссылка считается настоящей, если совпадает со ссылкой материала или встречается в его тексте.
+    Слово заголовка остаётся, пропадает только сама ссылка."""
+    known = {_norm_url(p["link"]) for p in items if p.get("link")}
+    haystack = "\n".join((p.get("title", "") + " " + p.get("text", "")) for p in items).lower()
+
+    def fix(m):
+        url = _norm_url(m.group(1))
+        if url and (url in known or url in haystack):
+            return m.group(0)
+        print(f"[!] Ссылка не из материалов — убрана: {m.group(1)[:120]}")
+        return m.group(2)
+
+    return re.sub(r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>', fix, body, flags=re.S | re.I)
+
+
 def trim_to_one_message(header, body, tail):
     """Если header+body+tail не влезает в одно сообщение Telegram,
     отбрасываем пункты с конца (наименее важные — дайджест отсортирован по важности),
@@ -461,7 +541,7 @@ def main():
     date_ru = f"{now_msk.day} {months[now_msk.month-1]} {now_msk.year}"
     header = f"<b>🪙 Главное за день · {date_ru}</b>\n\n"
 
-    items, sent_ids = collect_all()
+    items, sent = collect_all()
     recent = load_json(RECENT_DIGESTS_FILE, {"topics": []})
 
     ai_failed = False
@@ -478,6 +558,8 @@ def main():
 
     if body.strip() == "НЕТ_НОВОСТЕЙ":
         body = "За период существенных новостей по золоту и серебру не найдено."
+    elif AI_KEY and not ai_failed:
+        body = drop_unknown_links(body, items)
 
     # котировки в конец (только если дайджест сформирован)
     prices_block = ""
@@ -495,9 +577,15 @@ def main():
         # новости не помечаются отправленными и попадут в следующий запуск
         raise SystemExit("[!] Дайджест не доставлен в Telegram — журналы не обновлены.")
 
-    new_ids = [] if ai_failed else [p["id"] for p in items if p["id"]]
-    sent_ids.update(new_ids)
-    save_json(SENT_FILE, {"ids": list(sent_ids)[-4000:]})
+    # журнал обработанного: новые id дописываются в конец, при переполнении удаляются самые старые
+    old_ids = sent.get("ids", [])
+    known = set(old_ids)
+    new_ids = [] if ai_failed else [p["id"] for p in items if p["id"] and p["id"] not in known]
+    state = {"ids": (old_ids + new_ids)[-SENT_KEEP:]}
+    last_run = sent.get("last_run") if ai_failed else datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if last_run:
+        state["last_run"] = last_run  # время последнего успешного выпуска — от него считается окно сбора
+    save_json(SENT_FILE, state)
 
     if AI_KEY and not ai_failed and body and "не найдено" not in body:
         os.makedirs(DIGESTS_DIR, exist_ok=True)

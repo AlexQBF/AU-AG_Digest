@@ -7,6 +7,6 @@
     { "name": "Metals Focus",       "url": "https://metalsfocus.com/rss",           "enabled": true },
     { "name": "Silver Institute",   "url": "https://silverinstitute.org/rss",       "enabled": true },
     { "name": "World Gold Council", "url": "https://gold.org/rss.xml",              "enabled": true },
-    { "name": "Mining.com",         "url": "https://mining.com/rss",                "enabled": true }
+    { "name": "Mining.com",         "url": "https://www.mining.com/feed/",          "enabled": true }
   ]
 }
