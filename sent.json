@@ -1,15 +1,5 @@
 {
   "ids": [
-    "metaltorgnews/61023",
-    "dprom/7468",
-    "zolteh/5089",
-    "zolteh/5178",
-    "prometallinfo/15571",
-    "prometallinfo/14316",
-    "metaltorgnews/61663",
-    "metaltorgnews/60365",
-    "prometallinfo/15054",
-    "dprom/7545",
     "NEDRARU/1937",
     "NEDRARU/1812",
     "dprom/7548",
@@ -3999,7 +3989,17 @@
     "dprom/7652",
     "dprom/7653",
     "dprom/7658",
-    "dprom/7659"
+    "dprom/7659",
+    "zolteh/5232",
+    "nerzhavey/10172",
+    "Metals_Mining/24250",
+    "MetallurgyNow/4971",
+    "metallplace/17918",
+    "metallplace/17919",
+    "metaltorgnews/63466",
+    "metaltorgnews/63468",
+    "metaltorgnews/63470",
+    "dprom/7661"
   ],
-  "last_run": "2026-12-31T11:27:39+00:00"
+  "last_run": "2027-01-01T11:42:04+00:00"
 }
